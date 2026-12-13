@@ -47,7 +47,7 @@ DATABASE_URL = get_database_url()
 # Shared Postgres connection pool (small size for free-tier Neon)
 pool = ConnectionPool(
     conninfo=DATABASE_URL,
-    min_size=1,
+    min_size=0,
     max_size=5,
     max_idle=120,
     check=ConnectionPool.check_connection,
@@ -55,6 +55,7 @@ pool = ConnectionPool(
         "autocommit": True,
         "prepare_threshold": 0,
         "row_factory": dict_row,
+        "connect_timeout": 10,
     },
     open=True,
 )
