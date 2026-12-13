@@ -1,139 +1,119 @@
+<!--
+  index.html — TripMate AI Chat UI
+  --------------------------------
+  Main single-page interface for the travel planner: left sidebar for recent
+  trips, a chat workspace with welcome/starter cards, and a composer footer.
+  Loads Markdown rendering (marked) and PDF export (html2pdf) from CDNs.
+-->
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TripWeave AI</title>
-  <link rel="stylesheet" href="/static/style.css">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TripMate AI — Travel Assistant</title>
+    <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
-  <div class="page-bg">
-    <div class="gradient-circle circle-1"></div>
-    <div class="gradient-circle circle-2"></div>
-    <div class="gradient-circle circle-3"></div>
-  </div>
+    <div class="app-shell">
+        <!-- Mobile-only backdrop that closes the sidebar when tapped -->
+        <div id="sidebarBackdrop" class="sidebar-backdrop hidden" onclick="toggleSidebar(false)"></div>
 
-  <main class="app-container">
-    <section class="hero-section">
-      <div class="badge">
-        ✈️ TripWeave AI — LangGraph, MCP, Supervisor, Guardrails & HITL
-      </div>
-      <h1>Plan Your Perfect Trip with AI</h1>
-      <p>
-        Search flights, discover hotels, check weather, assess your budget,
-        and review the AI-generated draft before the final itinerary is created.
-      </p>
-    </section>
+        <!-- Left Sidebar (Clean: Brand + New Trip + Thread History) -->
+        <aside id="sidebar" class="sidebar">
+            <!-- Brand logo + "New Trip" action -->
+            <div class="sidebar-top">
+                <div class="brand">
+                    <div class="brand-icon" aria-hidden="true">✈</div>
+                    <div>
+                        <div class="brand-name">TripMate AI</div>
+                        <div class="brand-sub">AI Travel Planner</div>
+                    </div>
+                </div>
 
-    <section class="planner-card">
-      <div class="card-header">
-        <div>
-          <h2>Where do you want to go?</h2>
-          <p>
-            Example: Plan a complete 7 days Japan trip from Bangladesh under 2 lakhs.
-          </p>
-        </div>
-        <div class="status-pill">
-          <span class="status-dot"></span>
-          Online
-        </div>
-      </div>
+                <button class="new-chat-btn" onclick="startNewTrip()">
+                    <span>+</span> New Trip
+                </button>
+            </div>
 
-      <div class="input-area">
-        <textarea
-          id="userInput"
-          placeholder="Plan a complete 7 days Japan trip including flights, hotels and sightseeing under 2 lakhs..."
-        ></textarea>
-        <button id="sendBtn" onclick="sendMessage()">
-          <span id="btnText">Generate Draft</span>
-          <span id="btnLoader" class="loader hidden"></span>
-        </button>
-      </div>
+            <!-- Scrollable list of saved trip threads (populated by JS) -->
+            <div class="sidebar-section threads-section">
+                <div class="section-label">
+                    <span>Recent Trips</span>
+                    <span id="threadCount" class="count-badge">0</span>
+                </div>
+                <div id="threadList" class="thread-list">
+                    <div class="empty-hint">No saved trips yet</div>
+                </div>
+            </div>
+        </aside>
 
-     <div class="quick-prompts">
-        <button onclick="setPrompt('Plan a complete 7 days Japan trip from India including flights, hotels and sightseeing under 2 lakhs.')">
-          Japan Trip
-        </button>
+        <!-- Main Chat Workspace -->
+        <main class="chat-main">
+            <!-- Top bar with mobile sidebar toggle -->
+            <header class="topbar">
+                <button class="menu-btn" onclick="toggleSidebar()" aria-label="Toggle sidebar">
+                    ☰
+                </button>
+            </header>
 
-        <button onclick="setPrompt('Plan a 5 days Dubai trip from India with flights, hotels and sightseeing.')">
-          Dubai Trip
-        </button>
+            <!-- Chat area: shows either the welcome view or the message list -->
+            <section id="chatContainer" class="chat-container">
+                <!-- Welcome screen with quick-start example prompts -->
+                <div id="welcomeView" class="welcome-view">
+                    <h2>Where are we heading next?</h2>
 
-        <button onclick="setPrompt('Plan a 7 days Thailand trip from India with budget hotels and sightseeing.')">
-          Thailand Trip
-        </button>
+                    <div class="starter-grid">
+                        <button class="starter-card" onclick="useStarter('Plan a 5-day Japan trip from Ahmedabad under 1.5 lakhs. I eat vegetarian food and prefer budget hotels.')">
+                            <strong>Japan on a Budget</strong>
+                            <span>5 days from Ahmedabad · Veg · Under ₹1.5L</span>
+                        </button>
+                        <button class="starter-card" onclick="useStarter('Plan a 4-day Dubai trip with flights, hotels, and top sightseeing spots.')">
+                            <strong>Dubai City Break</strong>
+                            <span>4 days · Flights, stays &amp; highlights</span>
+                        </button>
+                        <button class="starter-card" onclick="useStarter('Plan a 5-day Bali trip with beach hotels, local vegetarian food, and relaxed pacing.')">
+                            <strong>Relaxed Bali Escape</strong>
+                            <span>5 days · Beaches, cafes &amp; slow travel</span>
+                        </button>
+                        <button class="starter-card" onclick="useStarter('Plan a 3-day weekend trip to Goa with budget stays near beaches.')">
+                            <strong>Goa Weekend Plan</strong>
+                            <span>3 days · Quick getaway &amp; stays</span>
+                        </button>
+                    </div>
+                </div>
 
-        <button onclick="setPrompt('Give me all country flight info from India.')">
-          Global Flights
-        </button>
-     </div>
-    </section>
+                <!-- Actual chat messages get rendered here once the user sends a message -->
+                <div id="messagesList" class="messages-list hidden"></div>
+            </section>
 
-    <section id="workflowSection" class="workflow-section hidden">
-      <div class="workflow-header">
-        <div>
-          <span class="eyebrow">Supervisor Agent</span>
-          <h2>Execution Plan</h2>
-        </div>
-        <span id="guardrailBadge" class="guardrail-badge">Guardrail passed</span>
-      </div>
-      <p id="supervisorReasoning" class="supervisor-reasoning"></p>
-      <div id="agentChips" class="agent-chips"></div>
-    </section>
+            <!-- Inline error banner (hidden unless an error occurs) -->
+            <div id="errorBanner" class="error-banner hidden"></div>
 
-    <section id="resultSection" class="result-section hidden">
-      <div class="result-header">
-        <div>
-          <h2 id="resultTitle">Your AI Travel Plan</h2>
-          <p id="threadInfo">Thread ID: -</p>
-        </div>
-        <div class="result-actions">
-          <button class="copy-btn" onclick="copyResult()">Copy</button>
-          <button class="download-btn" onclick="downloadPDF()">Download PDF</button>
-        </div>
-      </div>
+            <!-- Message composer: textarea + send button with spinner state -->
+            <footer class="composer-wrap">
+                <div class="composer-box">
+                    <textarea
+                        id="userInput"
+                        rows="1"
+                        placeholder="Type your travel query here..."
+                    ></textarea>
+                    <button id="sendBtn" class="send-btn" onclick="sendMessage()" aria-label="Send message">
+                        <span id="sendIcon">↑</span>
+                        <span id="sendSpinner" class="spinner hidden"></span>
+                    </button>
+                </div>
+                <div class="composer-hint">
+                    Press <strong>Enter</strong> to send · <strong>Shift + Enter</strong> for new line
+                </div>
+            </footer>
+        </main>
+    </div>
 
-      <div id="pdfContent" class="pdf-content">
-        <h1 class="pdf-title">AI Travel Plan</h1>
-        <div id="resultBox" class="result-box"></div>
-      </div>
-    </section>
+    <!-- Third-party libs: Markdown rendering + PDF export -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
 
-    <section id="approvalSection" class="approval-section hidden">
-      <div class="approval-icon">👤</div>
-      <div class="approval-content">
-        <span class="eyebrow">Human-in-the-Loop</span>
-        <h2>Review the draft itinerary</h2>
-        <p id="approvalRequest">
-          Approve the draft or provide feedback before the final plan is generated.
-        </p>
-
-        <textarea
-          id="approvalFeedback"
-          class="feedback-input"
-          placeholder="Add revision feedback, for example: reduce the hotel cost and add one free day..."
-        ></textarea>
-
-        <div class="approval-actions">
-          <button id="approveBtn" class="approve-btn" onclick="submitApproval(true)">
-            Approve & Generate Final
-          </button>
-          <button id="reviseBtn" class="revise-btn" onclick="submitApproval(false)">
-            Revise Using Feedback
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <section id="errorBox" class="error-box hidden"></section>
-  </main>
-
-  <footer>
-    Built with FastAPI, LangGraph, Groq, PostgreSQL, Tavily, AviationStack and MCP
-  </footer>
-
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
-  <script src="/static/script.js"></script>
+    <!-- App logic (chat, threads, streaming, exports) -->
+    <script src="/static/script.js?v=4"></script>
 </body>
 </html>
