@@ -1,323 +1,241 @@
+"""
+mcp_manager.py
+--------------
+Sets up and manages the MultiServerMCPClient connecting to five servers:
+local travel-utils, aviationstack, plus remote kiwi, trivago, and tavily.
+Provides cached tool loading, per-server grouping, and sync-safe tool calls
+backed by a persistent background asyncio loop.
+"""
+
+import asyncio
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any
+from retry_utils import retry_call
 
 import certifi
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
+ROOT_DIR = Path(__file__).resolve().parent
+load_dotenv(ROOT_DIR / ".env")
 
-# =========================================================
-# Environment setup
-# =========================================================
-
-
-# Determine the base directory of the project and load environment variables from .env
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
-
-
-# Set SSL certificate paths for secure HTTP requests
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
+# API keys loaded from environment (empty string if not configured)
+TAVILY_API_KEY = (os.getenv("TAVILY_API_KEY") or "").strip()
+AVIATION_KEY = (
+    os.getenv("AVIATION_STACK_API_KEY")
+    or os.getenv("AVIATIONSTACK_API_KEY")
+    or ""
+).strip()
 
-# Retrieve API keys from environment variables
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-AVIATION_STACK_API_KEY =  os.getenv("AVIATIONSTACK_API_KEY")
-OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-
-WEATHER_SERVER_PATH = BASE_DIR / "custom_weather_mcp_server.py"
-UVX_COMMAND = shutil.which("uvx") or "uvx"
-
-
-def _require_env(name: str, value: str | None) -> str:
-    """
-    Return an environment value or raise a clear error if missing.
-    This is used to ensure required API keys are present.
-    """
-    if not value:
-        raise RuntimeError(
-            f"{name} is missing. "
-            f"Add {name}=your_key to the project .env file."
-        )
-    return value
+# Persistent background event loop so sync LangGraph nodes can invoke async MCP tools safely
+_ASYNC_LOOP = asyncio.new_event_loop()
+_ASYNC_THREAD = threading.Thread(target=_ASYNC_LOOP.run_forever, daemon=True)
+_ASYNC_THREAD.start()
 
 
-def _subprocess_env(**updates: str | None) -> dict[str, str]:
-    """
-    Build a subprocess environment by copying the current environment
-    and adding (or updating) the given key-value pairs.
-    This is used to pass API keys to MCP server subprocesses.
-    """
-    env = os.environ.copy()
-    for key, value in updates.items():
-        if value:
-            env[key] = value
-    return env
+def run_async(coro: Any) -> Any:
+    """Run a coroutine on the background event loop and wait for its result."""
+    return asyncio.run_coroutine_threadsafe(coro, _ASYNC_LOOP).result()
 
 
-# =========================================================
-# LLM
-# =========================================================
+# =========================
+# Server Connection Discovery
+# =========================
 
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
-    api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
-)
+def _resolve_aviationstack_cmd() -> tuple[str, list[str]] | None:
+    """Find the installed aviationstack-mcp executable in the active venv or PATH."""
+    # 1) Prefer the binary sitting next to the active Python interpreter
+    exe_name = "aviationstack-mcp.exe" if os.name == "nt" else "aviationstack-mcp"
+    venv_exe = Path(sys.executable).parent / exe_name
+    if venv_exe.is_file():
+        return str(venv_exe), []
+
+    # 2) Fall back to PATH lookup
+    path_exe = shutil.which("aviationstack-mcp")
+    if path_exe:
+        return path_exe, []
+
+    # 3) Last resort: run through uvx (isolated environment runner)
+    uvx_exe = shutil.which("uvx")
+    if uvx_exe:
+        return uvx_exe, ["aviationstack-mcp"]
+
+    return None
 
 
-# =========================================================
-# MCP client
-# =========================================================
-
-# Create a multi‑server MCP client that connects to three different MCP servers:
-# - tavily: for web search (streamable HTTP)
-# - aviationstack: for flight/aviation data (stdio, using a Python package)
-# - weather: for current weather and forecast (stdio, using our custom script)
-
-client = MultiServerMCPClient(
-    {
-        "tavily": {
-            "transport": "streamable_http",
-            "url": (
-                "https://mcp.tavily.com/mcp/"
-                f"?tavilyApiKey={TAVILY_API_KEY or ''}"
-            ),
-        },
-        "aviationstack": {
-            "transport": "stdio",
-            "command": "python",
-            "args": [
-                "aviationstack-mcp",
-            ],
-            "env": _subprocess_env(
-                AVIATION_STACK_API_KEY=AVIATION_STACK_API_KEY,
-            ),
-        },
-        "weather": {
+def _build_server_connections() -> dict[str, dict[str, Any]]:
+    """Assemble the full connection dict passed to MultiServerMCPClient."""
+    connections: dict[str, dict[str, Any]] = {
+        # 1. Custom Local MCP (Weather, Currency, Route Distance)
+        "travel_utils": {
             "transport": "stdio",
             "command": sys.executable,
-            "args": [
-                str(WEATHER_SERVER_PATH),
-            ],
-            "env": _subprocess_env(
-                OPENWEATHER_API_KEY=OPENWEATHER_API_KEY,
-            ),
+            "args": [str(ROOT_DIR / "mcp_servers" / "travel_utils_mcp.py")],
+            "cwd": str(ROOT_DIR),
+            "env": dict(os.environ),
+        },
+        # 3. Remote MCP #1: Kiwi.com live flight fares
+        "kiwi": {
+            "transport": "http",
+            "url": "https://mcp.kiwi.com",
+            "terminate_on_close": False,
+        },
+        # 4. Remote MCP #2: trivago live hotel metasearch
+        "trivago": {
+            "transport": "http",
+            "url": "https://mcp.trivago.com/mcp",
         },
     }
+
+    # 2. Standard Local MCP: aviationstack-mcp (only if installed + key present)
+    aviation_cmd = _resolve_aviationstack_cmd()
+    if aviation_cmd and AVIATION_KEY:
+        cmd, args = aviation_cmd
+        aviation_env = dict(os.environ)
+        aviation_env["AVIATION_STACK_API_KEY"] = AVIATION_KEY
+        connections["aviationstack"] = {
+            "transport": "stdio",
+            "command": cmd,
+            "args": args,
+            "env": aviation_env,
+        }
+    else:
+        print(
+            "[MCP] Warning: skipping 'aviationstack' (ensure aviationstack-mcp is installed and AVIATIONSTACK_API_KEY is set).",
+            file=sys.stderr,
+        )
+
+    # 5. Remote MCP #3: Tavily web search (only if key present)
+    if TAVILY_API_KEY:
+        connections["tavily"] = {
+            "transport": "http",
+            "url": "https://mcp.tavily.com/mcp/",
+            "headers": {"Authorization": f"Bearer {TAVILY_API_KEY}"},
+        }
+    else:
+        print("[MCP] Warning: TAVILY_API_KEY missing; skipping remote Tavily MCP.", file=sys.stderr)
+
+    return connections
+
+
+mcp_client = MultiServerMCPClient(
+    _build_server_connections(),
+    tool_name_prefix=True,
+    handle_tool_errors=True,
 )
 
-
-async def _get_server_tool(
-    server_name: str,
-    tool_name: str,
-):
-    """
-    Load one specific tool from one MCP server.
-    This is designed to prevent a failing server (e.g., weather or aviation)
-    from crashing an unrelated request to Tavily.
-    It also performs prerequisite checks (API keys, file existence, uvx presence).
-    """
-    
-    # Validate required API keys and other prerequisites per server
-    if server_name == "tavily":
-        _require_env(
-            "TAVILY_API_KEY",
-            TAVILY_API_KEY,
-        )
-    elif server_name == "aviationstack":
-        _require_env(
-            "AVIATION_STACK_API_KEY",
-            AVIATION_STACK_API_KEY,
-        )
-        # Ensure uvx is available (used to run aviationstack-mcp)
-        if shutil.which("uvx") is None:
-            raise RuntimeError(
-                "uvx was not found. Install uv, reopen the terminal, "
-                "activate the travel environment, and run "
-                "`uvx --version`."
-            )
-    elif server_name == "weather":
-        _require_env(
-            "OPENWEATHER_API_KEY",
-            OPENWEATHER_API_KEY,
-        )
-        # Ensure the weather server script exists
-        if not WEATHER_SERVER_PATH.is_file():
-            raise FileNotFoundError(
-                f"Weather MCP server not found: "
-                f"{WEATHER_SERVER_PATH}"
-            )
-
-    # Load only the requested server's tools
-    tools = await client.get_tools(
-        server_name=server_name,
-    )
-
-    # Find the exact tool by name
-    tool = next(
-        (
-            item
-            for item in tools
-            if item.name == tool_name
-        ),
-        None,
-    )
-
-    if tool is None:
-        available_tools = (
-            ", ".join(
-                sorted(item.name for item in tools)
-            )
-            or "none"
-        )
-        raise RuntimeError(
-            f"MCP tool '{tool_name}' was not found "
-            f"on server '{server_name}'. "
-            f"Available tools: {available_tools}"
-        )
-
-    return tool
+_TOOLS_BY_SERVER: dict[str, list] | None = None
+_TOOLS_LOCK = threading.Lock()
 
 
-# =========================================================
-# MCP connection test
-# =========================================================
+# =========================
+# Tool Loading & Grouping
+# =========================
 
-async def get_all_tools() -> None:
-    """
-    Test every MCP server independently.
-    A failure in one server will not stop the testing of the others.
-    This is useful for debugging connectivity and tool availability.
-    """
-    for server_name in (
-        "tavily",
-        "aviationstack",
-        "weather",
-    ):
+async def _load_tools_by_server() -> dict[str, list]:
+    """Fetch tools from each server, skipping any that fail or time out."""
+    loaded: dict[str, list] = {}
+    for server_name in mcp_client.connections.keys():
         try:
-            tools = await client.get_tools(
-                server_name=server_name,
+            server_tools = await asyncio.wait_for(
+                mcp_client.get_tools(server_name=server_name),
+                timeout=30,
             )
-            tool_names = (
-                ", ".join(
-                    tool.name
-                    for tool in tools
-                )
-                or "no tools"
-            )
-            print(
-                f"{server_name}: OK -> {tool_names}"
-            )
-        except Exception as exc:
-            print(
-                f"{server_name}: FAILED -> "
-                f"{type(exc).__name__}: {exc}"
-            )
+            loaded[server_name] = list(server_tools)
+            names = [t.name for t in server_tools]
+            print(f"[MCP] Loaded {len(server_tools)} tools from '{server_name}': {names}")
+        except BaseException as exc:
+            # A single failing server must not break the whole app
+            loaded[server_name] = []
+            print(f"[MCP] Skipped '{server_name}' ({type(exc).__name__}: {exc})", file=sys.stderr)
+    return loaded
 
 
-# =========================================================
-# Tavily MCP
-# =========================================================
-
-async def tavily_mcp_search(query: str):
-    """Perform a web search using the Tavily MCP tool."""
-    search_tool = await _get_server_tool(
-        "tavily",
-        "tavily_search",
-    )
-    return await search_tool.ainvoke(
-        {
-            "query": query,
-        }
-    )
+def get_mcp_tools_by_server(force_reload: bool = False) -> dict[str, list]:
+    """Return cached LangChain tools grouped by MCP server name."""
+    global _TOOLS_BY_SERVER
+    with _TOOLS_LOCK:
+        if _TOOLS_BY_SERVER is None or force_reload:
+            _TOOLS_BY_SERVER = run_async(_load_tools_by_server())
+        return _TOOLS_BY_SERVER
 
 
-# =========================================================
-# AviationStack MCP
-# =========================================================
+def get_server_tools(*server_names: str, allow_names: set[str] | None = None) -> list:
+    """Return a flat list of LangChain tools for the specified MCP servers (optionally filtered by name)."""
+    by_server = get_mcp_tools_by_server()
+    selected: list = []
+    for name in server_names:
+        for tool_obj in by_server.get(name, []):
+            if allow_names is None or tool_obj.name in allow_names:
+                selected.append(tool_obj)
+    return selected
 
-async def aviation_mcp_call(
-    tool_name: str,
-    tool_args: dict[str, Any] | None = None,
-):
+
+# =========================
+# Sync-Safe Tool Invocation
+# =========================
+
+def call_mcp_tool(
+    tool_obj: Any,
+    args: dict[str, Any],
+    timeout: float = 25.0,
+    retries: int = 1,
+) -> str:
     """
-    Call a specific AviationStack MCP tool (e.g., flight search).
-    The tool name and arguments are provided dynamically.
+    Run an async MCP tool safely from normal sync Python code:
+    - Enforces a hard timeout so a slow remote server never freezes the app.
+    - Retries automatically if the remote server times out or drops the connection.
     """
-    aviation_tool = await _get_server_tool(
-        "aviationstack",
-        tool_name,
-    )
-    return await aviation_tool.ainvoke(
-        tool_args or {}
-    )
+    tool_name = getattr(tool_obj, "name", "mcp_tool")
 
+    async def _invoke():
+        return await asyncio.wait_for(tool_obj.ainvoke(args), timeout=timeout)
 
-# =========================================================
-# Weather MCP
-# =========================================================
+    def _run_once():
+        return run_async(_invoke())
 
-async def weather_mcp_search(city: str):
-    """Get the current weather for a given city using the weather MCP tool."""
-    weather_tool = await _get_server_tool(
-        "weather",
-        "get_current_weather",
-    )
-    return await weather_tool.ainvoke(
-        {
-            "city": city,
-        }
+    result = retry_call(
+        _run_once,
+        retries=retries,
+        base_delay=1.0,
+        label=f"MCP:{tool_name}",
     )
 
+    # Normalize mixed MCP response shapes into a single string
+    if isinstance(result, str):
+        return result
+    if isinstance(result, list):
+        parts = []
+        for item in result:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    return str(result)
 
-async def forecast_mcp_search(city: str):
-    """Get a 5‑day forecast for a given city using the weather MCP tool."""
-    forecast_tool = await _get_server_tool(
-        "weather",
-        "get_forecast",
-    )
-    return await forecast_tool.ainvoke(
-        {
-            "city": city,
-        }
-    )
 
+# =========================
+# Manual Smoke Test Entrypoint
+# =========================
 
-# =========================================================
-# Destination extractor
-# =========================================================
+if __name__ == "__main__":
+    grouped = get_mcp_tools_by_server(force_reload=True)
+    print("\n=== 5-Server MCP Summary ===")
+    for srv, srv_tools in grouped.items():
+        print(f"- {srv}: {len(srv_tools)} tools")
 
-def extract_destination(query: str) -> str:
-    """
-    Use the LLM to extract the destination city or country from a travel request.
-    The LLM is prompted to return only the destination name without extra text.
-    """
-    prompt = f"""
-    Extract only the destination city or country from the travel request.
-
-    Travel request:
-    {query}
-
-    Return only the destination name.
-    Do not add any explanation.
-    """
-
-    response = llm.invoke(prompt)
-
-    destination = str(
-        response.content
-    ).strip()
-
-    if not destination:
-        raise ValueError(
-            "The destination could not be extracted."
-        )
-
-    return destination
+    utils = {t.name: t for t in grouped.get("travel_utils", [])}
+    if "travel_utils_get_weather_forecast" in utils:
+        print("\n=== Weather Smoke Test ===")
+        print(call_mcp_tool(utils["travel_utils_get_weather_forecast"], {"city": "Dubai", "days": 3}))
+    if "travel_utils_convert_currency" in utils:
+        print("\n=== Currency Smoke Test ===")
+        print(call_mcp_tool(utils["travel_utils_convert_currency"], {"amount": 100, "from_currency": "USD", "to_currency": "INR"}))
